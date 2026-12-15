@@ -62,8 +62,40 @@ def ascii_fold(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
 
 
+_LATEX_ACCENTS = {'"': "\u0308", "'": "\u0301", "`": "\u0300", "^": "\u0302", "~": "\u0303",
+                  "=": "\u0304", ".": "\u0307", "c": "\u0327", "v": "\u030c", "H": "\u030b",
+                  "r": "\u030a", "u": "\u0306", "k": "\u0328"}
+_LATEX_SYMBOLS = {"ss": "ß", "aa": "å", "AA": "Å", "ae": "æ", "AE": "Æ", "oe": "œ", "OE": "Œ",
+                  "o": "ø", "O": "Ø", "l": "ł", "L": "Ł", "i": "i", "j": "j"}
+
+
+def _strip_latex(text: str) -> str:
+    """Decode common LaTeX escapes and unwrap \\text\\{...\\}-style macros for parsing."""
+    if not text or "\\" not in text:
+        return text
+    s = text
+    # Accents take their target directly (\'e or \'{e}); whitespace is never part of the accent, and
+    # allowing it would swallow the first letter of the next word after an escaped period ("U\.S\. economy").
+    s = re.sub(r"\\+([\"'`^~=])\{?([A-Za-z])\}?",
+               lambda m: unicodedata.normalize("NFC", m.group(2) + _LATEX_ACCENTS[m.group(1)]), s)
+    # A braced dot accent (\.{z}) is rare; unbraced \. is the escaped abbreviation period ("U\.S\.").
+    s = re.sub(r"\\+\.\{([A-Za-z])\}",
+               lambda m: unicodedata.normalize("NFC", m.group(1) + _LATEX_ACCENTS["."]), s)
+    s = re.sub(r"\\+\.", ".", s)
+    s = re.sub(r"\\+([cvrHuk])(?=\s*\{|\s)\s*\{?([A-Za-z])\}?",
+               lambda m: unicodedata.normalize("NFC", m.group(2) + _LATEX_ACCENTS[m.group(1)]), s)
+    s = re.sub(r"\\+(ss|aa|AA|ae|AE|oe|OE|o|O|l|L|i|j)(?![A-Za-z])",
+               lambda m: _LATEX_SYMBOLS[m.group(1)], s)
+    # \href{url}{text} shows only the text; keep the url out of titles/authors and separate groups.
+    s = re.sub(r"\\href\s*\{[^{}]*\}\s*\{([^{}]*)\}", r"\1 ", s)
+    prev = None
+    while prev != s:  # nested wrappers such as \chg{\emph{...}}
+        prev, s = s, re.sub(r"\\[A-Za-z]+\*?\s*\{([^{}]*)\}", r"\1 ", s)
+    return s.replace("{", "").replace("}", "")
+
+
 def tokens(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9]+", ascii_fold(text).lower())
+    return re.findall(r"[^\W_]+", ascii_fold(text).lower())
 
 
 STOP = {"a", "an", "the", "of", "in", "on", "for", "and", "to", "with", "by", "at", "from", "as",
@@ -112,7 +144,7 @@ def find_ids(text: str) -> dict:
 
 def looks_like_reference(line: str) -> bool:
     """A full bibliographic entry, not prose that happens to mention a year."""
-    body = _strip_marker(_strip_markdown(line))
+    body = _strip_marker(_strip_latex(_strip_markdown(line)))
     words = body.split()
     if len(words) < 6 or len(words) > 120:
         return False
@@ -203,7 +235,21 @@ _NAME_STOP = {"and", "of", "the", "in", "for", "with", "on", "a", "an", "to", "b
               "versus", "after", "among", "during", "between", "via", "under", "over"}
 
 
+def _title_candidate(text: str) -> bool:
+    """Reject journal/volume/year fragments such as "Atoms 10, 59 (2022)"."""
+    if len(text.split()) < 3:
+        return False
+    if sum(ch.isdigit() for ch in text) > 0.2 * len(text):
+        return False
+    if re.search(r"\(\s*(?:19|20)\d{2}[a-z]?\s*\)", text):
+        return False
+    if "," in text and not re.search(r"\b[a-z]{2,}\b", text):
+        return False
+    return True
+
+
 def guess_title(entry: str) -> Optional[str]:
+    entry = _strip_latex(entry)
     emph = _emphasized_title(entry)
     if emph and not _authorish(emph):
         return emph
@@ -234,22 +280,36 @@ def guess_title(entry: str) -> Optional[str]:
         words = seg.split()
         # "Pan, Y., et al., Proposing re-classification of ...": the title follows "et al.," in the same segment
         m = re.search(r"\bet\s+al\.?\s*,\s*(.+)$", seg)
-        if m and len(m.group(1).split()) >= 3:
+        if m and _title_candidate(m.group(1).strip(" .")):
             return m.group(1).strip(" .")
         if len(words) < 3 or _authorish(seg):
             continue
-        digits = sum(ch.isdigit() for ch in seg)
-        if digits > 0.2 * len(seg):
+        if not _title_candidate(seg.strip(" .")):
             continue
         return seg.strip(" .")
     return None
 
 
+def _looks_like_journal_fragment(title: str) -> bool:
+    """True when a title has no run of >=2 lower-case prose words ("Atoms 10, 59 (2022)")."""
+    run = 0
+    for word in re.findall(r"[^\W\d_]+", title or "", re.U):
+        if word.islower():
+            run += 1
+            if run >= 2:
+                return False
+        else:
+            run = 0
+    return True
+
+
 def guess_year(entry: str, title: Optional[str] = None) -> Optional[int]:
+    entry = _strip_latex(entry)
     e = DOI_RE.sub(" ", entry)
     e = URL_RE.sub(" ", e)
+    original = e
     if title:  # "...Survey 2003 to 2010. Ann Intern Med. 2014;160:..." -> the year is not in the title
-        e = e.replace(title, " ")
+        e = e.replace(_strip_latex(title), " ")
     m = re.search(r"\(\s*((?:19|20)\d{2})[a-z]?\s*[),]", e)
     if m:
         return int(m.group(1))
@@ -260,10 +320,19 @@ def guess_year(entry: str, title: Optional[str] = None) -> Optional[int]:
     if m:
         return int(m.group(1))
     m = YEAR_RE.search(e)
-    return int(m.group(1)) if m else None
+    if m:
+        return int(m.group(1))
+    if title and _looks_like_journal_fragment(title):
+        # Only a journal-fragment title may hold the only year; a real prose title with "(2008)"
+        # in it is not the publication year.
+        m = re.search(r"\(\s*((?:19|20)\d{2})[a-z]?\s*[),]", original)
+        if m:
+            return int(m.group(1))
+    return None
 
 
 def guess_first_author(entry: str) -> Optional[str]:
+    entry = _strip_latex(entry)
     emph = _emphasized_title(entry)
     # a bold author block ("**Rajkomar A, Oren E, et al.** Title ...") is not a title-first entry
     if emph and not _authorish(emph) and _strip_marker(entry).lstrip("*_“\"").startswith(emph[:10]):
@@ -272,8 +341,10 @@ def guess_first_author(entry: str) -> Optional[str]:
         m = re.search(r"([A-Z][\w'’\-]+)(?=\s+et al|,?\s*\(?(?:19|20)\d{2}\b|,?\s+(?:and|&)\s|,\s+[A-Z])", rest)
         return m.group(1) if m else None
     body = _strip_marker(_strip_markdown(entry))
-    # initials first ("B. I. Alzghoul, ...", "R D G Theakston (1995)"): the surname follows them
-    m = re.match(r"(?:[A-Z]\.\s*|[A-Z]\s+){1,3}([^\W\d_][\w'’\-]{1,})", body, re.U)
+    # initials first ("B. I. Alzghoul, ...", "R D G Theakston (1995)", "Yu.Ts. Oganessian",
+    # "H.-D. Betz"): the surname follows them
+    m = re.match(r"(?:(?:[A-Z][a-z]{0,2}\.|\b[A-Z](?=\s))(?:-[A-Z][a-z]{0,2}\.?)?\s*){1,4}"
+                 r"([^\W\d_][\w'’\-]{1,})", body, re.U)
     if m and m.group(1)[:1].isupper():  # "A systematic review of ..." is an article, not an initial
         return m.group(1)
     m = re.match(r"([^\W\d_][\w'’\-]*)", body, re.U)

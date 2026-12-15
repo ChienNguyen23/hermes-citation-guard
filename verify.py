@@ -85,12 +85,19 @@ def title_score(cit: dict, rec: dict) -> float:
     return sim
 
 
+def _has_nonlatin(text: str) -> bool:
+    return any(ch.isalpha() and ord(ch) > 0x024F for ch in (text or ""))
+
+
 def _name_match(cited: str, full: str) -> str:
-    """'exact' / 'spelling' (one-letter-ish variant: Eniko/Enikov, Bennett/Bennet) / ''."""
+    """'exact' / 'spelling' (one-letter-ish variant: Eniko/Enikov, Bennett/Bennet) /
+    'uncomparable' (different scripts, e.g. 'Li' vs 李金海) / ''."""
     c = tokens(cited)                    # "Kendall-Tackett" -> ["kendall", "tackett"]
     f = tokens(full)
     if c and all(t in f for t in c):
         return "exact"
+    if _has_nonlatin(cited) != _has_nonlatin(full):
+        return "uncomparable"
     joined = "".join(c)
     for t in f + ["".join(f[i:i + 2]) for i in range(len(f) - 1)]:
         if len(t) >= 4 and SequenceMatcher(None, joined, t).ratio() >= 0.85:
@@ -98,14 +105,38 @@ def _name_match(cited: str, full: str) -> str:
     return ""
 
 
+_AUTHOR_MATCHES = ("exact", "spelling")
+
+
+def _author_uncomparable(cit: dict, rec: dict) -> bool:
+    cited, authors = cit.get("first_author"), rec.get("authors") or []
+    if not cited or not authors:
+        return False
+    first = _name_match(cited, authors[0]["full"])
+    if first == "uncomparable":
+        return True
+    if first in _AUTHOR_MATCHES:
+        return False
+    later = [_name_match(cited, a["full"]) for a in authors[1:6]]
+    return "uncomparable" in later and not any(state in _AUTHOR_MATCHES for state in later)
+
+
 def _author_check(cit: dict, rec: dict) -> Optional[str]:
     """None if fine/unknown, else an issue string. Spelling variants are reported by _author_note."""
     cited = cit.get("first_author")
     authors = rec.get("authors") or []
-    if not cited or not authors or _name_match(cited, authors[0]["full"]):
+    if not cited or not authors:
         return None
-    if any(_name_match(cited, a["full"]) for a in authors[1:6]):
+    first = _name_match(cited, authors[0]["full"])
+    if first in _AUTHOR_MATCHES or first == "uncomparable":
+        return None
+    later = [_name_match(cited, a["full"]) for a in authors[1:6]]
+    if any(state in _AUTHOR_MATCHES for state in later):
         return f"first author: cited '{cited}', registry lists '{authors[0]['full']}' first"
+    if "uncomparable" in later:
+        # The author list includes an author that cannot be compared (different script): do not
+        # turn that into either a match or a mismatch, and make the result order-independent.
+        return None
     return f"authors: cited '{cited}' et al., registry has '{authors[0]['full']}' et al."
 
 
@@ -266,13 +297,15 @@ def check_one(cit: dict, client: Client, check_retraction: bool = True, suggest:
             return result
 
         if rec is not None:
+            has_title = bool(_content(cit.get("title") or ""))
             has_text = len(_content(cit.get("title") or "")) >= 4 or len(_content(cit["raw"])) >= 8
             score = title_score(cit, rec)
             known, agree = _known_agreement(cit, rec)
-            # Different work: the title clearly differs, unless first author AND year both match
-            # (then it is the same paper under a variant / truncated registry title); or the title
-            # only half-matches and neither author nor year matches.
-            different = (score < 0.5 and not (known == 2 and agree == 2)) or \
+            # Different work requires positive contradiction: a cited title that clearly differs,
+            # unless first author AND year both match (same paper under a variant / truncated
+            # registry title); or comparable metadata disagree while the title does not confirm a
+            # match. Missing dimensions are not evidence of a different work.
+            different = (has_title and score < 0.5 and not (known == 2 and agree == 2)) or \
                         (score < TITLE_OK and known >= 1 and agree == 0)
             if has_text and different:
                 result["status"] = "wrong_id"
@@ -286,10 +319,15 @@ def check_one(cit: dict, client: Client, check_retraction: bool = True, suggest:
                 return result
             if not has_text:
                 result["issues"].append("identifier exists; no title given to compare")
-            elif score < TITLE_OK and not cit.get("title") and known == 2 and agree == 2:
+            elif not has_title and _author_uncomparable(cit, rec):
+                result["issues"].append("identifier exists; author not comparable (different script); "
+                                         "no title given to compare")
+            elif not has_title and known >= 1 and agree == known:
                 # no title was cited (a reference inside a sentence, say), so there is nothing to
-                # compare; identifier + first author + year all agreeing is the evidence
-                result["issues"].append("identifier, first author and year agree; no title given to compare")
+                # compare; identifier + agreeing first author/year is the available evidence
+                result["issues"].append("identifier and known metadata agree; no title given to compare")
+            elif not has_title:
+                result["issues"].append("identifier exists; no title given to compare")
             elif score < TITLE_OK:
                 result["issues"].append(f"title differs from registry: '{rec.get('title')}'")
         else:
